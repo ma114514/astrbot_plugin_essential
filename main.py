@@ -1,20 +1,29 @@
-import random
-import asyncio
-import os
-import json
 import datetime
-import aiohttp
-import urllib.parse
+import json
 import logging
+import os
+import random
+import shlex
+
+import aiohttp
 from PIL import Image as PILImage
 from PIL import ImageDraw as PILImageDraw
 from PIL import ImageFont as PILImageFont
 from astrbot.api import AstrBotConfig
-from astrbot.api.all import AstrMessageEvent, CommandResult, Context, Image, Plain
-import astrbot.api.event.filter as filter
-from astrbot.api.star import register, Star
+from astrbot.api.event import AstrMessageEvent, CommandResult, filter
+from astrbot.api.star import Context, Star, register
 
 logger = logging.getLogger("astrbot")
+
+
+class AllowedSender(filter.CustomFilter):
+    blocked_qq_ids: frozenset[str] = frozenset()
+
+    def filter(self, event: AstrMessageEvent, config: AstrBotConfig) -> bool:
+        return (
+            event.get_platform_name() != "aiocqhttp"
+            or event.get_sender_id() not in self.blocked_qq_ids
+        )
 
 
 @register("astrbot_plugin_essential", "Soulter", "", "", "")
@@ -22,15 +31,13 @@ class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
+        AllowedSender.blocked_qq_ids = frozenset(
+            qq_id.strip()
+            for qq_id in config["blocked_qq_ids"].splitlines()
+            if qq_id.strip()
+        )
         self.PLUGIN_NAME = "astrbot_plugin_essential"
         PLUGIN_NAME = self.PLUGIN_NAME
-        path = os.path.abspath(os.path.dirname(__file__))
-        self.mc_html_tmpl = open(
-            path + "/templates/mcs.html", "r", encoding="utf-8"
-        ).read()
-        self.what_to_eat_data: list = json.loads(
-            open(path + "/resources/food.json", "r", encoding="utf-8").read()
-        )["data"]
 
         if not os.path.exists(f"data/{PLUGIN_NAME}_data.json"):
             with open(f"data/{PLUGIN_NAME}_data.json", "w", encoding="utf-8") as f:
@@ -47,7 +54,6 @@ class Main(Star):
             "https://www.loliapi.com/acg/pc/",
         ]
 
-        self.search_anmime_demand_users = {}
         self.daily_sleep_cache = {}
         self.good_morning_cd = {} 
 
@@ -59,10 +65,6 @@ class Main(Star):
             return 65
         return size if size > 0 else 65
 
-    def time_convert(self, t):
-        m, s = divmod(t, 60)
-        return f"{int(m)}分{int(s)}秒"
-    
     def get_cached_sleep_count(self, umo_id: str, date_str: str) -> int:
         """获取缓存的睡觉人数"""
         if umo_id not in self.daily_sleep_cache:
@@ -93,67 +95,8 @@ class Main(Star):
         """更新用户的CD时间"""
         self.good_morning_cd[user_id] = current_time
 
-    @filter.event_message_type(filter.EventMessageType.ALL)
-    async def handle_search_anime(self, message: AstrMessageEvent):
-        """检查是否有搜番请求"""
-        sender = message.get_sender_id()
-        if sender in self.search_anmime_demand_users:
-            message_obj = message.message_obj
-            url = "https://api.trace.moe/search?anilistInfo&url="
-            image_obj = None
-            for i in message_obj.message:
-                if isinstance(i, Image):
-                    image_obj = i
-                    break
-            try:
-                try:
-                    # 需要经过url encode
-                    image_url = urllib.parse.quote(image_obj.url)
-                    url += image_url
-                except BaseException as _:
-                    if sender in self.search_anmime_demand_users:
-                        del self.search_anmime_demand_users[sender]
-                    return CommandResult().error(
-                        f"发现不受本插件支持的图片数据：{type(image_obj)}，插件无法解析。"
-                    )
-
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url) as resp:
-                        if resp.status != 200:
-                            if sender in self.search_anmime_demand_users:
-                                del self.search_anmime_demand_users[sender]
-                            return CommandResult().error("请求失败")
-                        data = await resp.json()
-
-                if data["result"] and len(data["result"]) > 0:
-                    # 番剧时间转换为x分x秒
-                    data["result"][0]["from"] = self.time_convert(
-                        data["result"][0]["from"]
-                    )
-                    data["result"][0]["to"] = self.time_convert(data["result"][0]["to"])
-
-                    warn = ""
-                    if float(data["result"][0]["similarity"]) < 0.8:
-                        warn = "相似度过低，可能不是同一番剧。建议：相同尺寸大小的截图; 去除四周的黑边\n\n"
-                    if sender in self.search_anmime_demand_users:
-                        del self.search_anmime_demand_users[sender]
-                    return CommandResult(
-                        chain=[
-                            Plain(
-                                f"{warn}番名: {data['result'][0]['anilist']['title']['native']}\n相似度: {data['result'][0]['similarity']}\n剧集: 第{data['result'][0]['episode']}集\n时间: {data['result'][0]['from']} - {data['result'][0]['to']}\n精准空降截图:"
-                            ),
-                            Image.fromURL(data["result"][0]["image"]),
-                        ],
-                        use_t2i_=False,
-                    )
-                else:
-                    if sender in self.search_anmime_demand_users:
-                        del self.search_anmime_demand_users[sender]
-                    return CommandResult(True, False, [Plain("没有找到番剧")], "sf")
-            except Exception as e:
-                raise e
-
     @filter.command("喜报")
+    @filter.custom_filter(AllowedSender, False)
     async def congrats(self, message: AstrMessageEvent):
         """喜报生成器"""
         msg = message.message_str.replace("喜报", "").strip()
@@ -186,6 +129,7 @@ class Main(Star):
         return CommandResult().file_image("congrats_result.jpg")
 
     @filter.command("悲报")
+    @filter.custom_filter(AllowedSender, False)
     async def uncongrats(self, message: AstrMessageEvent):
         """悲报生成器"""
         msg = message.message_str.replace("悲报", "").strip()
@@ -218,6 +162,7 @@ class Main(Star):
         return CommandResult().file_image("uncongrats_result.jpg")
 
     @filter.command("moe")
+    @filter.custom_filter(AllowedSender, False)
     async def get_moe(self, message: AstrMessageEvent):
         """随机动漫图片"""
         shuffle = random.sample(self.moe_urls, len(self.moe_urls))
@@ -241,137 +186,68 @@ class Main(Star):
         except Exception as e:
             return CommandResult().error(f"保存图片失败: {e}")
 
-    @filter.command("搜番")
-    async def get_search_anime(self, message: AstrMessageEvent):
-        """以图搜番"""
-        sender = message.get_sender_id()
-        if sender in self.search_anmime_demand_users:
-            yield message.plain_result("正在等你发图喵，请不要重复发送")
-        self.search_anmime_demand_users[sender] = False
-        yield message.plain_result("请在 30 喵内发送一张图片让我识别喵")
-        await asyncio.sleep(30)
-        if sender in self.search_anmime_demand_users:
-            if self.search_anmime_demand_users[sender]:
-                del self.search_anmime_demand_users[sender]
-                return
-            del self.search_anmime_demand_users[sender]
-            yield message.plain_result("🧐你没有发送图片，搜番请求已取消了喵")
-
-    @filter.command("mcs")
-    async def mcs(self, message: AstrMessageEvent):
-        """查mc服务器"""
-        message_str = message.message_str
-        if message_str == "mcs":
-            return CommandResult().error("查 Minecraft 服务器。格式: /mcs [服务器地址]")
-        ip = message_str.replace("mcs", "").strip()
-        url = f"https://api.mcsrvstat.us/2/{ip}"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return CommandResult().error("请求失败")
-                data = await resp.json()
-                logger.info(f"获取到 {ip} 的服务器信息。")
-
-        # result = await context.image_renderer.render_custom_template(self.mc_html_tmpl, data, return_url=True)
-        motd = "查询失败"
-        if (
-            "motd" in data
-            and isinstance(data["motd"], dict)
-            and isinstance(data["motd"].get("clean"), list)
-        ):
-            motd_lines = [
-                i.strip()
-                for i in data["motd"]["clean"]
-                if isinstance(i, str) and i.strip()
-            ]
-            motd = "\n".join(motd_lines) if motd_lines else "查询失败"
-
-        players = "查询失败"
-        version = "查询失败"
-        if "error" in data:
-            return CommandResult().error(f"查询失败: {data['error']}")
-
-        name_list = []
-
-        if "players" in data:
-            players = f"{data['players']['online']}/{data['players']['max']}"
-
-            if "list" in data["players"]:
-                name_list = data["players"]["list"]
-
-        if "version" in data:
-            version = str(data["version"])
-
-        status = "🟢" if data["online"] else "🔴"
-
-        name_list_str = ""
-        if name_list:
-            name_list_str = "\n".join(name_list)
-        if not name_list_str:
-            name_list_str = "无玩家在线"
-
-        result_text = (
-            "【查询结果】\n"
-            f"状态: {status}\n"
-            f"服务器IP: {ip}\n"
-            f"版本: {version}\n"
-            f"MOTD: {motd}"
-            f"玩家人数: {players}\n"
-            f"在线玩家: \n{name_list_str}"
-        )
-
-        return CommandResult().message(result_text).use_t2i(False)
-
-    @filter.command("一言")
-    async def hitokoto(self, message: AstrMessageEvent):
-        """来一条一言"""
-        url = "https://v1.hitokoto.cn"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    return CommandResult().error("请求失败")
-                data = await resp.json()
-        return CommandResult().message(data["hitokoto"] + " —— " + data["from"])
-
-    async def save_what_eat_data(self):
-        path = os.path.abspath(os.path.dirname(__file__))
-        with open(path + "/resources/food.json", "w", encoding="utf-8") as f:
-            f.write(
-                json.dumps(
-                    {"data": self.what_to_eat_data}, ensure_ascii=False, indent=2
-                )
-            )
+    def _save_food_menu(self, foods: list[str]) -> bool:
+        previous_menu = self.config["food_menu"]
+        self.config["food_menu"] = "\n".join(foods)
+        try:
+            self.config.save_config()
+        except OSError:
+            self.config["food_menu"] = previous_menu
+            logger.exception("保存今天吃什么的菜单失败")
+            return False
+        return True
 
     @filter.command("今天吃什么")
+    @filter.custom_filter(AllowedSender, False)
     async def what_to_eat(self, message: AstrMessageEvent):
-        """今天吃什么"""
-        if "添加" in message.message_str:
-            l = message.message_str.split(" ")
-            # 今天吃什么 添加 xxx xxx xxx
-            if len(l) < 3:
-                return CommandResult().error(
-                    "格式：今天吃什么 添加 [食物1] [食物2] ..."
+        """随机选一道菜，或添加、删除菜单里的菜名。"""
+        foods = [
+            name.strip()
+            for name in self.config["food_menu"].splitlines()
+            if name.strip()
+        ]
+        parts = message.message_str.split(maxsplit=2)
+        action = parts[1] if len(parts) > 1 else ""
+        if action not in ("添加", "删除"):
+            if not foods:
+                return CommandResult().message(
+                    "菜单为空。发送“今天吃什么 添加 菜名”，或在 Web UI 添加。"
                 )
-            self.what_to_eat_data += l[2:]  # 添加食物
-            await self.save_what_eat_data()
-            return CommandResult().message("添加成功")
-        elif "删除" in message.message_str:
-            l = message.message_str.split(" ")
-            # 今天吃什么 删除 xxx xxx xxx
-            if len(l) < 3:
-                return CommandResult().error(
-                    "格式：今天吃什么 删除 [食物1] [食物2] ..."
-                )
-            for i in l[2:]:
-                if i in self.what_to_eat_data:
-                    self.what_to_eat_data.remove(i)
-            await self.save_what_eat_data()
-            return CommandResult().message("删除成功")
+            return CommandResult().message(f"今天吃 {random.choice(foods)}！")
 
-        ret = f"今天吃 {random.choice(self.what_to_eat_data)}！"
-        return CommandResult().message(ret)
+        usage = (
+            f"格式：今天吃什么 {action} 菜名1 菜名2（含空格的菜名用英文双引号括起来）"
+        )
+        try:
+            names = shlex.split(parts[2]) if len(parts) == 3 else []
+        except ValueError:
+            return CommandResult().message(usage)
+        names = [name.strip() for name in names if name.strip()]
+        if not names or any(len(name.splitlines()) != 1 for name in names):
+            return CommandResult().message(usage)
+
+        if action == "添加":
+            if not self._save_food_menu(foods + names):
+                return CommandResult().message("菜单保存失败，请重试。")
+            return CommandResult().message("已添加：" + "、".join(names))
+
+        requested = dict.fromkeys(names)
+        removed = [name for name in requested if name in foods]
+        missing = [name for name in requested if name not in foods]
+        if removed:
+            remaining = [name for name in foods if name not in requested]
+            if not self._save_food_menu(remaining):
+                return CommandResult().message("菜单保存失败，请重试。")
+
+        result = []
+        if removed:
+            result.append("已删除：" + "、".join(removed))
+        if missing:
+            result.append("未找到：" + "、".join(missing))
+        return CommandResult().message("\n".join(result))
 
     @filter.command("喜加一")
+    @filter.custom_filter(AllowedSender, False)
     async def epic_free_game(self, message: AstrMessageEvent):
         """EPIC 喜加一"""
         url = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions"
@@ -447,6 +323,7 @@ class Main(Star):
         )
 
     @filter.regex(r"^(早安|晚安)")
+    @filter.custom_filter(AllowedSender, False)
     async def good_morning(self, message: AstrMessageEvent):
         """和Bot说早晚安，记录睡眠时间，培养良好作息"""
         # CREDIT: 灵感部分借鉴自：https://github.com/MinatoAquaCrews/nonebot_plugin_morning
