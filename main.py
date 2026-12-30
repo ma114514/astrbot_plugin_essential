@@ -1,9 +1,10 @@
+import asyncio
 import datetime
-import json
 import logging
 import os
 import random
 import shlex
+from pathlib import Path
 
 import aiohttp
 from PIL import Image as PILImage
@@ -11,7 +12,11 @@ from PIL import ImageDraw as PILImageDraw
 from PIL import ImageFont as PILImageFont
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, CommandResult, filter
-from astrbot.api.star import Context, Star, register
+from astrbot.api.message_components import Image
+from astrbot.api.star import Context, Star
+from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+from .sleep_log import FILE_NAME, record_greeting
 
 logger = logging.getLogger("astrbot")
 
@@ -26,25 +31,14 @@ class AllowedSender(filter.CustomFilter):
         )
 
 
-@register("astrbot_plugin_essential", "Soulter", "", "", "")
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
         AllowedSender.blocked_qq_ids = frozenset(
-            qq_id.strip()
-            for qq_id in config["blocked_qq_ids"].splitlines()
-            if qq_id.strip()
+            qq_id.strip() for qq_id in config["blocked_qq_ids"].splitlines() if qq_id.strip()
         )
-        self.PLUGIN_NAME = "astrbot_plugin_essential"
-        PLUGIN_NAME = self.PLUGIN_NAME
-
-        if not os.path.exists(f"data/{PLUGIN_NAME}_data.json"):
-            with open(f"data/{PLUGIN_NAME}_data.json", "w", encoding="utf-8") as f:
-                f.write(json.dumps({}, ensure_ascii=False, indent=2))
-        with open(f"data/{PLUGIN_NAME}_data.json", "r", encoding="utf-8") as f:
-            self.data = json.loads(f.read())
-        self.good_morning_data = self.data.get("good_morning", {})
+        self.sleep_path = Path(get_astrbot_data_path()) / FILE_NAME
 
         # moe
         self.moe_urls = [
@@ -54,9 +48,6 @@ class Main(Star):
             "https://www.loliapi.com/acg/pc/",
         ]
 
-        self.daily_sleep_cache = {}
-        self.good_morning_cd = {} 
-
     def _get_report_font_size(self) -> int:
         size = self.config.get("report_font_size", 65)
         try:
@@ -64,36 +55,6 @@ class Main(Star):
         except (TypeError, ValueError):
             return 65
         return size if size > 0 else 65
-
-    def get_cached_sleep_count(self, umo_id: str, date_str: str) -> int:
-        """获取缓存的睡觉人数"""
-        if umo_id not in self.daily_sleep_cache:
-            self.daily_sleep_cache[umo_id] = {}
-        return self.daily_sleep_cache[umo_id].get(date_str, -1)
-
-    def update_sleep_cache(self, umo_id: str, date_str: str, count: int):
-        """更新睡觉人数缓存"""
-        if umo_id not in self.daily_sleep_cache:
-            self.daily_sleep_cache[umo_id] = {}
-        self.daily_sleep_cache[umo_id][date_str] = count
-
-    def invalidate_sleep_cache(self, umo_id: str, date_str: str):
-            """使缓存失效"""
-            if umo_id in self.daily_sleep_cache and date_str in self.daily_sleep_cache[umo_id]:
-                del self.daily_sleep_cache[umo_id][date_str]
-
-    def check_good_morning_cd(self, user_id: str, current_time: datetime.datetime) -> bool:
-        """检查用户是否在CD中，返回True表示在CD中"""
-        if user_id not in self.good_morning_cd:
-            return False
-        
-        last_time = self.good_morning_cd[user_id]
-        time_diff = (current_time - last_time).total_seconds()
-        return time_diff < 1800  # 硬编码30分钟
-
-    def update_good_morning_cd(self, user_id: str, current_time: datetime.datetime):
-        """更新用户的CD时间"""
-        self.good_morning_cd[user_id] = current_time
 
     @filter.command("喜报")
     @filter.custom_filter(AllowedSender, False)
@@ -165,26 +126,20 @@ class Main(Star):
     @filter.custom_filter(AllowedSender, False)
     async def get_moe(self, message: AstrMessageEvent):
         """随机动漫图片"""
-        shuffle = random.sample(self.moe_urls, len(self.moe_urls))
-        for url in shuffle:
-            try:
-                async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            for url in random.sample(self.moe_urls, len(self.moe_urls)):
+                try:
                     async with session.get(url) as resp:
                         if resp.status != 200:
-                            return CommandResult().error(f"获取图片失败: {resp.status}")
+                            continue
                         data = await resp.read()
-                        break
-            except Exception as e:
-                logger.error(f"从 {url} 获取图片失败: {e}。正在尝试下一个API。")
-                continue
-        # 保存图片到本地
-        try:
-            with open("moe.jpg", "wb") as f:
-                f.write(data)
-            return CommandResult().file_image("moe.jpg")
-
-        except Exception as e:
-            return CommandResult().error(f"保存图片失败: {e}")
+                        if data:
+                            break
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    logger.warning("图片来源请求失败（%s），尝试下一来源", type(exc).__name__)
+            else:
+                return CommandResult().message("获取图片失败，请稍后重试。")
+        return CommandResult(chain=[Image.fromBytes(data)])
 
     def _save_food_menu(self, foods: list[str]) -> bool:
         previous_menu = self.config["food_menu"]
@@ -201,11 +156,7 @@ class Main(Star):
     @filter.custom_filter(AllowedSender, False)
     async def what_to_eat(self, message: AstrMessageEvent):
         """随机选一道菜，或添加、删除菜单里的菜名。"""
-        foods = [
-            name.strip()
-            for name in self.config["food_menu"].splitlines()
-            if name.strip()
-        ]
+        foods = [name.strip() for name in self.config["food_menu"].splitlines() if name.strip()]
         parts = message.message_str.split(maxsplit=2)
         action = parts[1] if len(parts) > 1 else ""
         if action not in ("添加", "删除"):
@@ -215,9 +166,7 @@ class Main(Star):
                 )
             return CommandResult().message(f"今天吃 {random.choice(foods)}！")
 
-        usage = (
-            f"格式：今天吃什么 {action} 菜名1 菜名2（含空格的菜名用英文双引号括起来）"
-        )
+        usage = f"格式：今天吃什么 {action} 菜名1 菜名2（含空格的菜名用英文双引号括起来）"
         try:
             names = shlex.split(parts[2]) if len(parts) == 3 else []
         except ValueError:
@@ -266,12 +215,8 @@ class Main(Star):
             try:
                 if not game.get("promotions"):
                     continue
-                original_price = game["price"]["totalPrice"]["fmtPrice"][
-                    "originalPrice"
-                ]
-                discount_price = game["price"]["totalPrice"]["fmtPrice"][
-                    "discountPrice"
-                ]
+                original_price = game["price"]["totalPrice"]["fmtPrice"]["originalPrice"]
+                discount_price = game["price"]["totalPrice"]["fmtPrice"]["discountPrice"]
                 promotions = game["promotions"]["promotionalOffers"]
                 upcoming_promotions = game["promotions"]["upcomingPromotionalOffers"]
 
@@ -325,94 +270,44 @@ class Main(Star):
     @filter.regex(r"^(早安|晚安)")
     @filter.custom_filter(AllowedSender, False)
     async def good_morning(self, message: AstrMessageEvent):
-        """和Bot说早晚安，记录睡眠时间，培养良好作息"""
-        # CREDIT: 灵感部分借鉴自：https://github.com/MinatoAquaCrews/nonebot_plugin_morning
-        umo_id = message.unified_msg_origin
-        user_id = message.message_obj.sender.user_id
-        user_name = message.message_obj.sender.nickname
-        curr_utc8 = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-        curr_human = curr_utc8.strftime("%Y-%m-%d %H:%M:%S")
-
-        # 检查CD
-        if self.check_good_morning_cd(user_id, curr_utc8):
-            return CommandResult().message("你刚刚已经说过早安/晚安了，请30分钟后再试喵~").use_t2i(False)
-
-        is_night = "晚安" in message.message_str
-
-        if umo_id in self.good_morning_data:
-            umo = self.good_morning_data[umo_id]
-        else:
-            umo = {}
-        if user_id in umo:
-            user = umo[user_id]
-        else:
-            user = {
-                "daily": {
-                    "morning_time": "",
-                    "night_time": "",
-                }
-            }
-
-        if is_night:
-            user["daily"]["night_time"] = curr_human
-            user["daily"]["morning_time"] = ""  # 晚安后清空早安时间
-        else:
-            user["daily"]["morning_time"] = curr_human
-
-        umo[user_id] = user
-        self.good_morning_data[umo_id] = umo
-
-        with open(f"data/{self.PLUGIN_NAME}_data.json", "w", encoding="utf-8") as f:
-            f.write(json.dumps(self.good_morning_data, ensure_ascii=False, indent=2))
-            
-        # 更新CD
-        self.update_good_morning_cd(user_id, curr_utc8)
-
-        # 根据 day 判断今天是本群第几个睡觉的
-        curr_day: int = curr_utc8.day
-        curr_date_str = curr_utc8.strftime("%Y-%m-%d")
-
-        self.invalidate_sleep_cache(umo_id, curr_date_str)
-        curr_day_sleeping = 0
-        for v in umo.values():
-            if v["daily"]["night_time"] and not v["daily"]["morning_time"]:
-                # he/she is sleeping
-                user_day = datetime.datetime.strptime(
-                    v["daily"]["night_time"], "%Y-%m-%d %H:%M:%S"
-                ).day
-                if user_day == curr_day:
-                    curr_day_sleeping += 1
-        
-        # 更新缓存为最新计算结果
-        self.update_sleep_cache(umo_id, curr_date_str, curr_day_sleeping)
-
-        if not is_night:
-            # 计算睡眠时间: xx小时xx分
-            sleep_duration_human = ""
-            if user["daily"]["night_time"]:
-                night_time = datetime.datetime.strptime(
-                    user["daily"]["night_time"], "%Y-%m-%d %H:%M:%S"
-                )
-                morning_time = datetime.datetime.strptime(
-                    user["daily"]["morning_time"], "%Y-%m-%d %H:%M:%S"
-                )
-                sleep_duration = (morning_time - night_time).total_seconds()
-                hrs = int(sleep_duration / 3600)
-                mins = int((sleep_duration % 3600) / 60)
-                sleep_duration_human = f"{hrs}小时{mins}分"
-
+        """按会话记录晚安，并在下一次早安结算睡眠时长。"""
+        # 灵感来自 https://github.com/MinatoAquaCrews/nonebot_plugin_morning
+        sender = message.message_obj.sender
+        user_id = str(sender.user_id or "")
+        session = message.unified_msg_origin
+        if not user_id or not session:
+            return CommandResult().message("无法识别会话或用户，未记录本次问候。").use_t2i(False)
+        night = message.message_str.strip().startswith("晚安")
+        try:
+            entry = await asyncio.to_thread(
+                record_greeting, self.sleep_path, session, user_id, night
+            )
+        except ValueError:
+            logger.exception("早晚安记录无法解析，已保留原文件")
             return (
                 CommandResult()
-                .message(
-                    f"早上好喵，{user_name}！\n现在是 {curr_human}，昨晚你睡了 {sleep_duration_human}。"
-                )
+                .message("早晚安记录格式或时间异常，未写入。请管理员检查数据文件和系统时间。")
                 .use_t2i(False)
             )
-        else:
+        except OSError:
+            logger.exception("读写早晚安记录失败")
             return (
                 CommandResult()
-                .message(
-                    f"快睡觉喵，{user_name}！\n现在是 {curr_human}，你是本群今天第 {curr_day_sleeping} 个睡觉的。"
-                )
+                .message("未能保存早晚安记录，请检查存储空间和文件权限后重试。")
                 .use_t2i(False)
             )
+
+        if entry.retry_minutes is not None:
+            return (
+                CommandResult()
+                .message(f"请在 {entry.retry_minutes} 分钟后再说早安或晚安。")
+                .use_t2i(False)
+            )
+        name = f"，{sender.nickname}" if sender.nickname else ""
+        text = f"{'晚安' if night else '早安'}{name}！\n{entry.time}"
+        if entry.position is not None and message.get_group_id():
+            text += f"，你是本群今天第 {entry.position} 个睡觉的。"
+        elif entry.sleep_minutes is not None:
+            hours, minutes = divmod(entry.sleep_minutes, 60)
+            text += f"，你睡了 {hours}小时{minutes}分。"
+        return CommandResult().message(text).use_t2i(False)

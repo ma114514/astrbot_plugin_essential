@@ -1,6 +1,5 @@
 name: astrbot_plugin_essential
 desc: 随机动漫图片、喜报和悲报、今天吃什么、早晚安记录、Epic 免费游戏。
-help:
-version: v1.1.0
-author: Soulter,FateTrial
+version: v1.2.0
+author: Soulter, FateTrial, ma114514
 repo: https://github.com/ma114514/astrbot_plugin_essential
